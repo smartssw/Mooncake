@@ -4687,9 +4687,18 @@ mod extent_store_engine_tests {
             .into_iter()
             .map(|result| result.expect("coalesced write should succeed"))
             .collect::<Vec<_>>();
+        // Read destinations must never be page-aligned, otherwise a read whose
+        // record payload start is also aligned becomes direct-read eligible and
+        // is excluded from the coalescing candidates below. A bare
+        // `payload.len() + 1` allocation is not enough: the allocator may
+        // return a page-aligned pointer for it, which silently splits the
+        // batch between the direct-read and coalesced paths and breaks the
+        // `coalesced_logical_reads == payloads.len()` assertion further down.
+        // Reading through an offset-by-one slice keeps every destination
+        // misaligned by construction on any allocator.
         let mut coalesced_buffers = coalesced_payloads
             .iter()
-            .map(|payload| vec![0u8; payload.len() + 1])
+            .map(|payload| vec![0u8; payload.len() + 1 + EXTENT_STORE_ALIGNMENT as usize])
             .collect::<Vec<_>>();
         let mut coalesced_reads = coalesced_locators
             .iter()
@@ -4698,7 +4707,7 @@ mod extent_store_engine_tests {
             .map(|((locator, payload), buffer)| ExtentStoreRead {
                 locator,
                 expected_len: payload.len() as u64,
-                dst: buffer.as_mut_slice(),
+                dst: &mut buffer[1..payload.len() + 1],
                 allow_intermediate_buffer: true,
                 allow_padded_direct_read: false,
             })
@@ -4713,7 +4722,7 @@ mod extent_store_engine_tests {
             );
         }
         for (buffer, payload) in coalesced_buffers.iter().zip(coalesced_payloads.iter()) {
-            assert_eq!(&buffer[..payload.len()], payload.as_slice());
+            assert_eq!(&buffer[1..payload.len() + 1], payload.as_slice());
         }
         assert!(coalesced_stats.coalesced_read_groups > 0 || coalesced_stats.buffered_read_ops > 0);
         if coalesced_stats.coalesced_read_groups > 0 {
@@ -4771,9 +4780,15 @@ mod extent_store_engine_tests {
         packed_file
             .write_at(&[packed_payloads[0].as_slice()[0] ^ 0xFF], corrupt_offset)
             .expect("packed payload corruption should succeed");
+        // Same alignment caveat as the coalesced reads above: a page-aligned
+        // destination makes every record direct-read eligible, which drops the
+        // whole batch out of the packed-block path and skips the packed payload
+        // checksum validation this section is trying to exercise. Offset the
+        // reads by one byte so the checksummed packed path is exercised
+        // deterministically on any allocator.
         let mut packed_buffers = packed_payloads
             .iter()
-            .map(|payload| vec![0u8; payload.len()])
+            .map(|payload| vec![0u8; payload.len() + 1])
             .collect::<Vec<_>>();
         let mut packed_reads = packed_locators
             .iter()
@@ -4782,7 +4797,7 @@ mod extent_store_engine_tests {
             .map(|((locator, payload), buffer)| ExtentStoreRead {
                 locator,
                 expected_len: payload.len() as u64,
-                dst: buffer.as_mut_slice(),
+                dst: &mut buffer[1..],
                 allow_intermediate_buffer: true,
                 allow_padded_direct_read: false,
             })
